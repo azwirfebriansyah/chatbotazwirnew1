@@ -2,16 +2,21 @@ require("dotenv").config();
 const express = require("express");
 const path = require("path");
 const mysql = require("mysql2");
+const multer = require("multer"); // Import multer untuk penanganan file
 const { Telegraf } = require("telegraf");
 const { GoogleGenAI } = require("@google/genai");
 
 const app = express();
 
+// Konfigurasi Penyimpanan File dari Website (Disimpan di memori ram sementara)
+const storage = multer.memoryStorage();
+const upload = multer({ storage: storage });
+
 app.use(express.json());
 app.use(express.urlencoded({ extended: false }));
 app.use(express.static(path.join(__dirname, "public")));
 
-// 1. Koneksi ke Database WampServer
+// 1. Koneksi ke Database WampServer (MySQL port 3307)
 const db = mysql.createConnection({
   host: process.env.DB_HOST,
   user: process.env.DB_USER,
@@ -32,30 +37,35 @@ db.connect((err) => {
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 const bot = new Telegraf(process.env.TELEGRAM_TOKEN);
 
-// --- FUNGSI BARU: RETRY OTOMATIS JIKA SERVER GOOGLE SIBUK (ERROR 503) ---
-async function panggilGeminiDenganRetry(pesan, maxRetry = 3, delay = 2000) {
+// --- PERBAIKAN FUNGSI RETRY GEMINI (Lebih Kuat & Sensitif Terhadap Error Gambar) ---
+async function panggilGeminiDenganRetry(contents, maxRetry = 3, delay = 3000) {
   for (let i = 0; i < maxRetry; i++) {
     try {
       const response = await ai.models.generateContent({
         model: "gemini-2.5-flash",
-        contents: pesan,
+        contents: contents,
       });
-      return response.text; // Jika sukses, langsung kembalikan hasilnya
+      return response.text; // Sukses -> Kembalikan teks jawaban
     } catch (error) {
-      // Jika terkena error 503 (High Demand) dan jatah retry masih ada
-      if (error.status === 503 && i < maxRetry - 1) {
+      // Deteksi error sibuk 503, baik berbentuk angka status ataupun text pesan UNAVAILABLE
+      const isServiceUnavailable =
+        error.status === 503 ||
+        (error.message && error.message.includes("503")) ||
+        (error.message && error.message.includes("UNAVAILABLE"));
+
+      if (isServiceUnavailable && i < maxRetry - 1) {
         console.log(
-          `[Gemini Sibuk] Percobaan ke-${i + 1} gagal. Mencoba lagi dalam ${delay / 1000} detik...`,
+          `[Gemini Gambar/Teks Sibuk] Percobaan ke-${i + 1} antre. Mengulang dalam ${delay / 1000} detik...`,
         );
         await new Promise((resolve) => setTimeout(resolve, delay));
       } else {
-        throw error; // Jika error lain atau jatah retry habis, lempar errornya
+        throw error; // Jika sudah mentok maxRetry atau jenis error lain, lemparkan keluar
       }
     }
   }
 }
 
-// --- LOGIKA UTAMA UNTUK TELEGRAM ---
+// --- LOGIKA UTAMA UNTUK TELEGRAM (Tetap Aktif) ---
 bot.start((ctx) =>
   ctx.reply(
     `Halo ${ctx.from.first_name}! Ada yang bisa dibantu lewat Telegram Azwir Bot?`,
@@ -66,25 +76,18 @@ bot.on("text", async (ctx) => {
   const namaUser = ctx.from.first_name;
 
   try {
-    // Menggunakan fungsi retry yang baru kita buat
     const balasanAI = await panggilGeminiDenganRetry(pesanUser);
-
     ctx.reply(balasanAI);
 
-    const query =
-      "INSERT INTO riwayat_chat (sumber, nama_user, pesan_user, balasan_ai) VALUES (?, ?, ?, ?)";
-    db.query(query, ["Telegram", namaUser, pesanUser, balasanAI], (err) => {
-      if (err)
-        console.error(
-          "Gagal menyimpan chat Telegram ke database:",
-          err.message,
-        );
-      else console.log("Chat Telegram berhasil disimpan ke WampServer!");
-    });
-  } catch (error) {
-    console.error("Error final dari Telegram Gemini:", error.message);
+    // Simpan ke database
+    db.query(
+      "INSERT INTO riwayat_chat (sumber, nama_user, pesan_user, balasan_ai) VALUES (?, ?, ?, ?)",
+      ["Telegram", namaUser, pesanUser, balasanAI],
+    );
+  } catch (e) {
+    console.error("Error Telegram:", e.message);
     ctx.reply(
-      "Maaf, server AI milik Google sedang sangat sibuk. Tolong kirim ulang pesanmu beberapa saat lagi ya!",
+      "Maaf, server AI sedang mengalami antrean padat. Coba beberapa saat lagi ya.",
     );
   }
 });
@@ -92,29 +95,72 @@ bot
   .launch()
   .then(() => console.log("Bot Telegram ChatbotAzwirNew telah Aktif!"));
 
-// --- LOGIKA UTAMA UNTUK WEBSITE (API ENDPOINT) ---
-app.post("/api/chat", async (req, res) => {
-  const pesanUser = req.body.message;
-  const namaUser = "User Website";
+// --- LOGIKA UTAMA WEBSITE (Mendukung Teks + Gambar/File) ---
+app.post("/api/chat", upload.single("file"), async (req, res) => {
+  const pesanTeks = req.body.message || "";
+  const file = req.file;
+  let namaFileLog = "-";
 
   try {
-    // Menggunakan fungsi retry yang baru kita buat
-    const balasanAI = await panggilGeminiDenganRetry(pesanUser);
+    let contentsPayload = [];
 
+    // 1. Jika ada file yang diunggah
+    if (file) {
+      namaFileLog = file.originalname;
+
+      // Jika tipenya gambar, konversi Buffer ke Base64 agar Gemini bisa 'melihat' gambarnya
+      if (file.mimetype.startsWith("image/")) {
+        contentsPayload.push({
+          inlineData: {
+            data: file.buffer.toString("base64"),
+            mimeType: file.mimetype,
+          },
+        });
+      } else {
+        // Jika file non-gambar (pdf, doc, dll), berikan info nama teks ke AI
+        contentsPayload.push(
+          `[User mengunggah file non-gambar bernama: ${file.originalname}]`,
+        );
+      }
+    }
+
+    // 2. Pemetaan Teks Pesan
+    if (pesanTeks) {
+      contentsPayload.push(pesanTeks);
+    } else if (file && !pesanTeks) {
+      // Jika kirim gambar kosongan tanpa ngetik teks, suruh AI menjelaskan isinya secara otomatis
+      contentsPayload.push(
+        "Tolong jelaskan objek atau isi dari berkas/gambar ini.",
+      );
+    }
+
+    // Panggil fungsi Gemini yang sudah dilengkapi Auto-Retry cerdas
+    const balasanAI = await panggilGeminiDenganRetry(contentsPayload);
+
+    // Kirim response sukses ke frontend website
     res.json({ reply: balasanAI });
+
+    // Format penulisan teks pesan untuk log database WampServer
+    const dataPesanLog = pesanTeks
+      ? `${pesanTeks} (File: ${namaFileLog})`
+      : `(Mengirim File: ${namaFileLog})`;
 
     const query =
       "INSERT INTO riwayat_chat (sumber, nama_user, pesan_user, balasan_ai) VALUES (?, ?, ?, ?)";
-    db.query(query, ["Website", namaUser, pesanUser, balasanAI], (err) => {
-      if (err)
-        console.error("Gagal menyimpan chat Website ke database:", err.message);
-      else console.log("Chat Website berhasil disimpan ke WampServer!");
-    });
+    db.query(
+      query,
+      ["Website", "User Website", dataPesanLog, balasanAI],
+      (err) => {
+        if (err) console.error("Gagal simpan ke database:", err.message);
+        else
+          console.log("Chat multimedia website sukses disimpan ke WampServer!");
+      },
+    );
   } catch (error) {
-    console.error("Error final dari Website Gemini:", error.message);
+    console.error("Error Website Multimedia:", error.message);
     res.status(500).json({
       reply:
-        "Server AI Google sedang sibuk menghadapi antrean padat. Coba klik kirim lagi ya!",
+        "Server AI Google sedang sangat padat antrean. Tolong klik kirim ulang pesan/gambar kamu ya!",
     });
   }
 });
